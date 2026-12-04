@@ -339,7 +339,7 @@ class TemplateObjectList:
         return list(dict.fromkeys(queryset))
 
     def _load(self, pks, cache=False):
-        return _load_objects(self._queryset, pks, self._state, cache=cache)
+        return _load_objects(self._queryset.model, pks, self._state, cache=cache)
 
 
 #
@@ -521,15 +521,17 @@ def _fetch_full_data(model, pk, user):
     return _serialize(serializer_class, instance)
 
 
-def _load_objects(queryset, pks, state, cache=False):
+def _load_objects(model, pks, state, cache=False):
     """
     Serialize the objects with the given primary keys in one batch, returning a list of full TemplateObjects in the
-    order of the keys. If cache is True, add their representations to the render's cache.
+    order of the keys. If cache is True, add their representations to the render's cache. The keys must come from a
+    list restricted to the objects the rendering user is permitted to view.
     """
-    model = queryset.model
     if not pks or (serializer_class := _get_serializer_class(model)) is None:
         return []
-    instances = _prepare_queryset(queryset.filter(pk__in=pks), serializer_class)
+    # The keys come from the (restricted) list, so load the objects from the REST API viewset's queryset, which may
+    # annotate fields the serializer renders
+    instances = _prepare_queryset(_get_base_queryset(model).filter(pk__in=pks), serializer_class)
     data = {item['id']: item for item in _serialize(serializer_class, list(instances), many=True)}
     if cache:
         for pk, item in data.items():

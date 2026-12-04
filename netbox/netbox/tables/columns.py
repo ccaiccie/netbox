@@ -7,6 +7,7 @@ import django_tables2 as tables
 from django.conf import settings
 from django.contrib.auth.context_processors import auth
 from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import PermissionDenied
 from django.db.models import Case, DateField, DateTimeField, IntegerField, Q, Value, When
 from django.db.models.fields.json import KeyTextTransform
 from django.template import Context, Template
@@ -23,6 +24,7 @@ from extras.choices import CustomFieldTypeChoices
 from utilities.object_types import object_type_identifier, object_type_name
 from utilities.permissions import get_permission_for_model
 from utilities.request import get_safe_request_context
+from utilities.template_objects import TEMPLATE_OBJECTS_CHUNK_SIZE, get_template_objects
 from utilities.templatetags.builtins.filters import isodatetime, render_markdown
 from utilities.validators import url_scheme_is_allowed
 from utilities.views import get_action_url
@@ -719,18 +721,64 @@ class CustomLinkColumn(tables.Column):
         super().__init__(*args, **kwargs)
 
     def _render_customlink(self, record, table):
+        request = getattr(table, 'context', {}).get('request')
+        # Share the render state among all of the table's custom link columns
+        if not hasattr(table, '_custom_link_render_state'):
+            table._custom_link_render_state = self.customlink.get_render_state(request)
+        if (state := table._custom_link_render_state) is not None:
+            obj = self._get_template_object(record, table, state)
+            context = self.customlink.get_restricted_context(obj, state, request, debug=settings.DEBUG)
+            return self.customlink.render(context, restricted=state)
+
         context = {
             'object': record,
             'debug': settings.DEBUG,
         }
-        if request := getattr(table, 'context', {}).get('request'):
+        if request:
             # If the request is available, include a sanitized subset of it as context
             context.update({
                 'request': get_safe_request_context(request),
                 **auth(request),
             })
-
         return self.customlink.render(context)
+
+    @staticmethod
+    def _get_template_object(record, table, state):
+        """
+        Return the TemplateObject for a record. The records on the table's current page are serialized at once, or
+        for an unpaginated table (e.g. an export), the records in chunks following this one.
+        """
+        objects = table.__dict__.setdefault('_custom_link_objects', {})
+        if record.pk not in objects:
+            if page := getattr(table, 'page', None):
+                pks = [row.record.pk for row in page.object_list]
+                if record.pk not in pks:
+                    pks.append(record.pk)
+            else:
+                # Retain only the current chunk of an unpaginated table
+                objects.clear()
+                pks = CustomLinkColumn._get_chunk(record, table)
+            for pk in pks:
+                objects.setdefault(pk, None)
+            for obj in get_template_objects(type(record)._default_manager.filter(pk__in=pks), state):
+                objects[obj['id']] = obj
+        if (obj := objects.get(record.pk)) is None:
+            raise PermissionDenied(_('You do not have permission to view this object.'))
+        return obj
+
+    @staticmethod
+    def _get_chunk(record, table):
+        """
+        Return the primary keys of the records in an unpaginated table, starting from the given record.
+        """
+        if not hasattr(table, '_custom_link_pks'):
+            queryset = getattr(table.data, 'data', None)
+            pks = list(queryset.values_list('pk', flat=True)) if hasattr(queryset, 'values_list') else []
+            table._custom_link_pks = (pks, {pk: i for i, pk in enumerate(pks)})
+        pks, positions = table._custom_link_pks
+        if (start := positions.get(record.pk)) is None:
+            return [record.pk]
+        return pks[start:start + TEMPLATE_OBJECTS_CHUNK_SIZE]
 
     def render(self, record, table, **kwargs):
         try:

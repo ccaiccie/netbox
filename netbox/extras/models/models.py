@@ -4,6 +4,7 @@ import urllib.parse
 from pathlib import Path
 
 from django.conf import settings
+from django.contrib.auth.models import AnonymousUser, Permission
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelation
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
@@ -51,7 +52,9 @@ from utilities.jinja2 import (
 )
 from utilities.querydict import dict_to_querydict
 from utilities.querysets import RestrictedQuerySet
+from utilities.request import get_safe_request_context
 from utilities.tables import get_table_for_model
+from utilities.template_objects import TemplateObject, get_template_object, to_plain_data
 
 __all__ = (
     'Bookmark',
@@ -503,16 +506,50 @@ class CustomLink(CloningMixin, ExportTemplatesMixin, OwnerMixin, ChangeLoggedMod
     def docs_url(self):
         return f'{settings.STATIC_URL}docs/models/extras/customlink/'
 
-    def render(self, context):
+    @staticmethod
+    def get_render_state(request):
+        """
+        Return the state for rendering custom links in restricted mode on behalf of the request's user, or None if
+        restricted mode isn't selected.
+        """
+        if get_template_rendering_mode('custom_links') != TEMPLATE_RENDERING_RESTRICTED:
+            return None
+        # Links render for every row of a table, so cap the objects a query() can return
+        return RestrictedRenderState(
+            getattr(request, 'user', None),
+            max_results=get_config().MAX_PAGE_SIZE or CUSTOM_LINK_QUERY_MAX_RESULTS,
+        )
+
+    @staticmethod
+    def get_restricted_context(obj, state, request=None, debug=False):
+        """
+        Return the context for rendering custom links for the given object in restricted mode. The object is
+        represented by a TemplateObject, and the user and their permissions by plain data.
+        """
+        context = {
+            'object': obj if isinstance(obj, TemplateObject) else get_template_object(obj, state),
+            'debug': debug,
+        }
+        if request is not None:
+            user = getattr(request, 'user', None) or AnonymousUser()
+            context.update({
+                'request': to_plain_data(get_safe_request_context(request)),
+                'user': {'id': user.pk, 'username': user.get_username()},
+                'perms': _get_model_permissions(user, state),
+            })
+        return context
+
+    def render(self, context, restricted=None):
         """
         Render the CustomLink given the provided context, and return the text, link, and link_target.
 
         :param context: The context passed to Jinja2
+        :param restricted: A RestrictedRenderState, to render in restricted mode
         """
-        text = render_jinja2(self.link_text, context).strip()
+        text = render_jinja2(self.link_text, context, restricted=restricted).strip()
         if not text:
             return {}
-        link = render_jinja2(self.link_url, context).strip()
+        link = render_jinja2(self.link_url, context, restricted=restricted).strip()
         link_target = ' target="_blank"' if self.new_window else ''
 
         # Sanitize link text
@@ -532,6 +569,30 @@ class CustomLink(CloningMixin, ExportTemplatesMixin, OwnerMixin, ChangeLoggedMod
             'link': link,
             'link_target': link_target,
         }
+
+
+def _get_model_permissions(user, state):
+    """
+    Return the user's model-level permissions as a nested dict (e.g. perms['dcim']['change_device']), cached for the
+    render.
+    """
+    key = ('model_permissions', user.pk)
+    if key not in state.cache:
+        perms = {}
+        for app_label, codename in Permission.objects.values_list('content_type__app_label', 'codename'):
+            try:
+                permitted = user.has_perm(f'{app_label}.{codename}')
+            except ValueError:
+                # Not a model permission which NetBox can evaluate (e.g. core.sync)
+                continue
+            if permitted:
+                perms.setdefault(app_label, {})[codename] = True
+        # Add any permissions granted for custom actions (e.g. dcim.render_config_device)
+        for name in user.get_all_permissions():
+            app_label, _, codename = name.partition('.')
+            perms.setdefault(app_label, {})[codename] = True
+        state.cache[key] = perms
+    return state.cache[key]
 
 
 class ExportTemplate(

@@ -1,13 +1,18 @@
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from django.contrib.auth.context_processors import PermWrapper
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, override_settings
 from django.utils.html import escape
 
 from core.models import ObjectType
 from dcim.models import Site
+from dcim.tables import SiteTable
 from extras.models import CustomLink
 from extras.templatetags.custom_links import custom_links
+from tenancy.models import Tenant, TenantGroup
 from users.models import ObjectPermission
+from utilities.template_objects import _load_objects
 
 User = get_user_model()
 
@@ -226,3 +231,110 @@ class CustomLinkRenderErrorEscapingTest(TestCase):
         rendered = self.render(self.make_user_with_view_permission('user4'))
         self.assertNotIn(self.XSS_PAYLOAD, rendered)
         self.assertIn(escape(self.XSS_PAYLOAD), rendered)
+
+
+@override_settings(TEMPLATE_RENDERING={'custom_links': 'restricted'})
+class CustomLinkRestrictedRenderingTest(TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        tenant_group = TenantGroup.objects.create(name='Tenant Group 1', slug='corp')
+        tenant = Tenant.objects.create(name='Tenant 1', slug='tenant-1', group=tenant_group)
+        cls.sites = (
+            Site.objects.create(name='Site 1', slug='site-1', tenant=tenant),
+            Site.objects.create(name='Site 2', slug='site-2'),
+            Site.objects.create(name='Site 3', slug='site-3'),
+        )
+        cls.user = User.objects.create_user(username='user1')
+        for model, actions in ((Site, ['view']), (CustomLink, ['view']), (Tenant, ['view']), (TenantGroup, ['view'])):
+            permission = ObjectPermission.objects.create(name=f'{model.__name__} permission', actions=actions)
+            permission.object_types.set([ObjectType.objects.get_for_model(model)])
+            permission.users.set([cls.user])
+
+    def get_request(self):
+        request = RequestFactory().get('/dcim/sites/', {'foo': 'bar'})
+        request.user = User.objects.get(pk=self.user.pk)
+        return request
+
+    def render_link(self, link_text):
+        custom_link = CustomLink.objects.create(
+            name='Custom Link 1', enabled=True, link_text=link_text, link_url='http://example.com/'
+        )
+        custom_link.object_types.set([ObjectType.objects.get_for_model(Site)])
+        request = self.get_request()
+        context = {'request': request, 'user': request.user, 'perms': PermWrapper(request.user)}
+        return custom_links(context, self.sites[0])
+
+    def test_context(self):
+        cases = (
+            ('{{ object.name }} {{ object.status.value }}', 'Site 1 active'),
+            ('{{ object.tenant.group.slug }}', 'corp'),
+            ('{{ user.username }}', 'user1'),
+            ('{{ perms.dcim.view_site }} {{ perms.dcim.change_site is defined }}', 'True False'),
+            ('{{ request.path }} {{ request.GET.foo }}', '/dcim/sites/ bar'),
+            ('{{ query("dcim.site").count() }}', '3'),
+        )
+        for link_text, expected in cases:
+            with self.subTest(link_text=link_text):
+                try:
+                    self.assertIn(f'>{expected}</a>', self.render_link(link_text))
+                finally:
+                    CustomLink.objects.all().delete()
+
+    def test_restricted_access(self):
+        output = self.render_link('{{ object._model }}')
+        self.assertIn('mdi-alert', output)
+        self.assertIn('not permitted', output)
+
+    def test_table_column(self):
+        custom_link_type = ObjectType.objects.get_for_model(Site)
+        for name, link_text in (('Link 1', '{{ object.name }}'), ('Link 2', '{{ object.tenant.name }}')):
+            custom_link = CustomLink.objects.create(name=name, enabled=True, link_text=link_text, link_url='/')
+            custom_link.object_types.set([custom_link_type])
+        table = SiteTable(Site.objects.order_by('name'))
+        table.context = {'request': self.get_request()}
+        table.paginate(per_page=2)
+
+        with patch('utilities.template_objects._load_objects', wraps=_load_objects) as load_objects:
+            cells = [
+                (row.get_cell('cl_Link 1'), row.get_cell('cl_Link 2')) for row in table.page.object_list
+            ]
+        self.assertIn('>Site 1</a>', cells[0][0])
+        self.assertIn('>Tenant 1</a>', cells[0][1])
+        self.assertIn('>Site 2</a>', cells[1][0])
+        # The records on the page are serialized at once, for both columns
+        self.assertEqual([len(call.args[1]) for call in load_objects.call_args_list], [2])
+
+    @patch('netbox.tables.columns.TEMPLATE_OBJECTS_CHUNK_SIZE', 2)
+    def test_table_export(self):
+        custom_link = CustomLink.objects.create(
+            name='Link 1', enabled=True, link_text='x', link_url='/{{ object.slug }}'
+        )
+        custom_link.object_types.set([ObjectType.objects.get_for_model(Site)])
+        table = SiteTable(Site.objects.order_by('name'))
+        table.context = {'request': self.get_request()}
+
+        with patch('utilities.template_objects._load_objects', wraps=_load_objects) as load_objects:
+            values = [row.get_cell_value('cl_Link 1') for row in table.rows]
+        self.assertEqual(values, ['/site-1', '/site-2', '/site-3'])
+        # An unpaginated table is serialized in chunks
+        self.assertEqual([len(call.args[1]) for call in load_objects.call_args_list], [2, 1])
+
+    def test_table_record_not_permitted(self):
+        ObjectPermission.objects.filter(name='Site permission').update(constraints={'slug': 'site-2'})
+        custom_link = CustomLink.objects.create(
+            name='Link 1', enabled=True, link_text='{{ object.name }}', link_url='/'
+        )
+        custom_link.object_types.set([ObjectType.objects.get_for_model(Site)])
+        table = SiteTable(Site.objects.order_by('name'))
+        table.context = {'request': self.get_request()}
+        table.paginate(per_page=3)
+        cells = [row.get_cell('cl_Link 1') for row in table.page.object_list]
+        self.assertIn('permission', cells[0])
+        self.assertIn('>Site 2</a>', cells[1])
+
+    def test_custom_action_permissions(self):
+        permission = ObjectPermission.objects.create(name='Render config', actions=['render_config'])
+        permission.object_types.set([ObjectType.objects.get_for_model(Site)])
+        permission.users.set([self.user])
+        self.assertIn('>True</a>', self.render_link('{{ perms.dcim.render_config_site }}'))
