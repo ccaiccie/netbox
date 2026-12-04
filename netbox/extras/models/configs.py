@@ -21,6 +21,7 @@ from netbox.models.features import CloningMixin, CustomLinksMixin, ExportTemplat
 from netbox.models.mixins import OwnerMixin
 from utilities.data import deepmerge
 from utilities.jsonschema import validate_schema
+from utilities.template_objects import get_template_object, get_template_objects, to_plain_data
 
 __all__ = (
     'ConfigContext',
@@ -452,6 +453,8 @@ class ConfigTemplate(
         )
     )
 
+    template_rendering_feature = 'config_templates'
+
     class Meta:
         ordering = ('name',)
         indexes = (
@@ -472,6 +475,15 @@ class ConfigTemplate(
         """
         self.template_code = self.validate_synced_value('template_code', self.data_file.data_as_string)
     sync_data.alters_data = True
+
+    def get_restricted_context(self, state, context=None, queryset=None):
+        """
+        In restricted mode, objects in the context (e.g. the device being rendered) are represented by TemplateObjects,
+        and everything else (e.g. config context data) by plain data. The caller is responsible for ensuring that the
+        user is permitted to view the objects.
+        """
+        context = {key: _get_restricted_value(value, state) for key, value in (context or {}).items()}
+        return super().get_restricted_context(state, context=context, queryset=queryset)
 
     def get_environment_params(self, restricted=False):
         """
@@ -515,3 +527,19 @@ class ConfigTemplate(
                 parts.append(_("Line: {lineno}").format(lineno=exc.lineno))
             return "\n".join(parts)
         return f"{type(exc).__name__}: {exc}"
+
+
+def _get_restricted_value(value, state):
+    """
+    Represent a context value for restricted rendering: objects as TemplateObjects, querysets as TemplateObjectLists,
+    and anything else as plain data.
+    """
+    if isinstance(value, models.Model):
+        return get_template_object(value, state)
+    if isinstance(value, models.QuerySet):
+        return get_template_objects(value, state)
+    if isinstance(value, dict):
+        return {key: _get_restricted_value(item, state) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_get_restricted_value(item, state) for item in value]
+    return to_plain_data(value)

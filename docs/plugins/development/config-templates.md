@@ -124,9 +124,15 @@ The returned dict is merged into the template context, so `my_plugin` becomes av
 
 Devices and virtual machines provide two methods for rendering their configuration outside of a web request, for example from a background job, a custom script, or a management command. For the same template and extra context, these produce the same output as the "Render Config" tab in the UI and the `render-config` REST API endpoint.
 
-### `render_config(config_template=None, extra_context=None)`
+### `render_config(config_template=None, extra_context=None, user=None)`
 
 Renders and returns the object's configuration as text. If `config_template` is not given, the template is resolved from the object, its role, or its platform (in that order). Returns `None` if no template applies. Rendering errors are raised to the caller.
+
+When config templates are rendered in [restricted mode](../../features/configuration-rendering.md#restricted-rendering), the template runs on behalf of `user`, which is required: related objects and `query()` results are limited to those the user is permitted to view. Objects passed in `extra_context` (including in lists and dictionaries) are represented in the same way as the rendered object.
+
+```python
+config = device.render_config(extra_context={'deploy_id': 42}, user=request.user)
+```
 
 ```python
 from dcim.models import Device
@@ -154,4 +160,4 @@ config = device.render_config(extra_context={'deploy_id': 42})
 Returns the context used to render the object's config template: its [config context](../../features/context-data.md) data, then any extra context, then the object itself under its model name (`device` or `virtualmachine`). The object always takes precedence, so extra context can't replace it.
 
 !!! note "Permissions"
-    Neither method checks permissions. If you render a configuration on behalf of a user, confirm that the user has the `render_config` and `view` permissions for the object, as the UI and REST API do. If you pass a `config_template` the user selected, also confirm that they have `view` permission for that template.
+    Neither method checks permissions on the object being rendered, even in restricted mode. If you render a configuration on behalf of a user, confirm that the user has the `render_config` and `view` permissions for the object, as the UI and REST API do. If you pass a `config_template` the user selected, also confirm that they have `view` permission for that template.
